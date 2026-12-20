@@ -60,7 +60,7 @@ packages/
 
 ### packages/core
 
-The domain model and execution engine. No I/O happens here — storage is injected via Effect `Layer`.
+The domain model and execution engine. No I/O happens here — storage is injected via Effect `Layer`. The one exception is the opt-in `./notifiers` subpath, which must not be re-exported from `index.ts`.
 
 Key files:
 - `schema.ts` — `RunRecord` (with `functionName`, `retryAfter`), `StepRecord`, `EventPayload`, `RunStatus` (includes `"retrying"`), `StepStatus`
@@ -73,6 +73,7 @@ Key files:
 - `lifecycle.ts` — run lifecycle events (`stepwise/run.completed` / `.failed` / `.cancelled`), `emitLifecycleEvent`, `hasLifecycleOrigin`, reserved `stepwise/` prefix
 - `executor.ts` — `dispatchEvent()` creates pending runs and returns `Array<{runId, functionName}>`; `executeRun()` drives a single run and returns `{ status, dispatched }`; `dispatchCronTicks(from, to)` creates runs for cron ticks in `(from, to]`
 - `testing.ts` (subpath `@integration-stepper/core/testing`) — `createTestRunner(fn, layer)` for unit tests
+- `notifiers.ts` (subpath `@integration-stepper/core/notifiers`) — `webhookNotifier({ name, url, on, functions?, secret?, retry?, timeout? })` returns one ordinary function per status (`<name>:<status>`) that POSTs the lifecycle event in a retried step, optionally HMAC-signed. Step outputs and errors must never contain the URL or secret
 
 **Memoised replay model**: on each pickup, the handler re-executes from the top. Completed steps return their stored output immediately. When a new step completes for the first time, `step.run` throws `StepperPark` to abort the handler — the run goes back to `"pending"` for the next pickup to continue from where it left off. **Handlers must be deterministic** (same step sequence on every execution).
 
@@ -117,7 +118,7 @@ HTTP API:
 - `POST /api/runs/bulk-cancel` / `bulk-retry` — `{ filter: { status?, functionName? } }`; bulk-cancel accepts `pending`/`retrying`/`waiting`
 - `GET /api/events` — list events newest first (`name`, `limit`, `offset`), each with `runCount`
 - `GET /api/events/:id` — event detail with its runs
-- `POST /api/events/:id/replay` — re-dispatch the event's name + data under a new id; returns `{ id, replayOf, runs }`
+- `POST /api/events/:id/replay` — re-dispatch the event's name + data under a new id; returns `{ id, replayOf, runs }`; `400` for `invoke/*` and `cron/*` events (`stepwise/*` can be replayed, to re-send a notification)
 - `GET /api/integrations` — lists registered functions (`event` or `cron`, the other is null)
 - `GET /api/stream` — SSE for live updates: `event.dispatched`, and `run.updated` relayed from Postgres `NOTIFY stepper_run_updates` (sent by workers on claim/finish and by cancel/retry; see `run-updates.ts`)
 - `GET /health`
