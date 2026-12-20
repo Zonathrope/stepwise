@@ -202,7 +202,8 @@ describe("webhookNotifier delivery", () => {
     // The receiver echoes everything it was sent
     const { requests, port } = await listen((res, n) => {
       const { headers } = requests[n - 1]!
-      res.writeHead(n === 1 ? 200 : 500).end(JSON.stringify(headers))
+      // No keep-alive: fetch could reuse the dead connection below and report that instead of a refusal
+      res.writeHead(n === 1 ? 200 : 500, { connection: "close" }).end(JSON.stringify(headers))
     })
     const options = {
       url: `http://bob:p%40ssw0rd@127.0.0.1:${port}/hook/pathtoken?key=querytoken`,
