@@ -13,6 +13,10 @@
     "./testing": {
       "import": "./dist/testing.js",
       "types": "./dist/testing.d.ts"
+    },
+    "./notifiers": {
+      "import": "./dist/notifiers.js",
+      "types": "./dist/notifiers.d.ts"
     }
   },
   "scripts": {

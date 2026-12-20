@@ -5,6 +5,7 @@ import {
   dispatchEvent,
   INTERNAL_EVENT_PREFIXES,
   isInternalEventName,
+  isReservedEventName,
   Storage,
   ValidationError,
   type EventPayload,
@@ -152,7 +153,11 @@ eventsRouter.get("/:id", async (c) => {
   })
 })
 
-/** Re-send a stored event's name and data under a new id, creating fresh runs. */
+/**
+ * Re-send a stored event's name and data under a new id, creating fresh runs. Of the events the
+ * runtime emits, only `stepwise/*` can be replayed, to send a notification again. `invoke/*` and
+ * `cron/*` events are bookkeeping for one specific run, so a copy has no meaning (ADR 0004).
+ */
 eventsRouter.post("/:id/replay", async (c) => {
   const eventId = c.req.param("id")
   const original = await Effect.runPromiseExit(
@@ -167,6 +172,10 @@ eventsRouter.post("/:id/replay", async (c) => {
   }
 
   const { name, data } = original.value.value
+  if (isInternalEventName(name) && !isReservedEventName(name)) {
+    return c.json({ error: `"${name}" events are internal and can't be replayed` }, 400)
+  }
+
   return dispatchAndRespond(
     c,
     { id: randomUUID(), name, data, timestamp: new Date() },
