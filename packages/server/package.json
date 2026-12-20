@@ -17,7 +17,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/bin.ts",
-    "test": "tsx --test src/metrics.test.ts src/events-route.test.ts src/runs-cancel.test.ts src/worker-heartbeat.test.ts src/lifecycle.test.ts",
+    "test": "tsx --test --test-concurrency=1 src/metrics.test.ts src/events-route.test.ts src/runs-cancel.test.ts src/worker-heartbeat.test.ts src/lifecycle.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "clean": "rm -rf dist *.tsbuildinfo"
   },

@@ -53,6 +53,8 @@ export class Worker {
 
   private shuttingDown = false
   private inFlightCount = 0
+  /** Pickup cycles in progress; shutdown waits for them so none claims a run afterwards. */
+  private readonly pickups = new Set<Promise<void>>()
   private shutdownResolve: (() => void) | null = null
   private pollTimer: ReturnType<typeof setTimeout> | null = null
   private cronTimer: ReturnType<typeof setTimeout> | null = null
@@ -105,6 +107,10 @@ export class Worker {
       }
       this.listenSql = null
     }
+
+    // A pickup already in its transaction may still commit claims; those runs join the
+    // in-flight ones below instead of being left "running" with nobody executing them.
+    await Promise.all(this.pickups)
 
     // Keep heartbeating while in-flight runs drain, so nobody re-queues them meanwhile
     if (this.inFlightCount > 0) {
@@ -264,7 +270,16 @@ export class Worker {
 
   private async pickupCycle(): Promise<void> {
     if (this.shuttingDown) return
+    const cycle = this.claimAndExecute()
+    this.pickups.add(cycle)
+    try {
+      await cycle
+    } finally {
+      this.pickups.delete(cycle)
+    }
+  }
 
+  private async claimAndExecute(): Promise<void> {
     const slots = this.concurrency - this.inFlightCount
     if (slots <= 0) return
 
@@ -312,6 +327,9 @@ export class Worker {
           `
         )
 
+        // Shutdown began while we were querying: leave the runs to other workers
+        if (this.shuttingDown) return { picked: [], heldBack: 0 }
+
         const candidates = rows.map((r) => ({
           id: r.id,
           concurrency:
@@ -355,7 +373,7 @@ export class Worker {
       for (const runId of picked) void notifyRunUpdate(this.db, runId)
 
       for (const runId of picked) {
-        if (this.shuttingDown) break
+        // Claimed means executed, even if shutdown has begun: it waits for this cycle and its runs
         this.inFlightCount++
         void this.executeOne(runId)
       }
