@@ -85,6 +85,49 @@ export class RunNotFoundError extends Error {
   }
 }
 
+export interface PendingRun {
+  runId: string
+  functionName: string
+  /** The last status seen, or null if the run was never fetched successfully. */
+  lastStatus: RunStatus | null
+}
+
+export class SendAndWaitTimeoutError extends Error {
+  override readonly name = "SendAndWaitTimeoutError"
+  constructor(
+    /** The event that was sent. Its runs keep going; `waitForRun` can pick them up again. */
+    readonly eventId: string,
+    readonly timeoutMs: number,
+    /** The runs that had not finished in time. */
+    readonly pending: ReadonlyArray<PendingRun>,
+    /** Results of the runs that did finish, by function name. */
+    readonly results: Readonly<Record<string, RunResult>>,
+  ) {
+    super(
+      `Event ${eventId}: ${pending.length} run(s) did not finish within ${timeoutMs}ms: ` +
+        pending.map((r) => `${r.functionName} (${r.runId}, last status: ${r.lastStatus ?? "unknown"})`).join(", "),
+    )
+  }
+}
+
+/** A message on the server's live stream (`GET /api/stream`). */
+export type StreamMessage =
+  | { type: "connected" }
+  | { type: "event.dispatched"; eventId: string; eventName: string; runIds: string[] }
+  /** `runId` is null for a bulk change (bulk cancel/retry) that may affect any run. */
+  | { type: "run.updated"; runId: string | null }
+
+export interface SubscribeOptions {
+  /** Called once the server has accepted the subscription. */
+  onOpen?: () => void
+  /**
+   * Called if the stream ends other than by unsubscribing: it could not be opened, the
+   * connection failed (`error` set), or the server closed it (`error` undefined).
+   * The client does not reconnect; call `subscribe` again to resume.
+   */
+  onClose?: (error?: unknown) => void
+}
+
 export interface StepperClient<EventMap extends Record<string, unknown>> {
   send<E extends keyof EventMap>(event: E, data: EventMap[E]): Promise<SendEventResult>
   /** Fetch a run with its steps. Rejects with `RunNotFoundError` for an unknown id. */
@@ -95,6 +138,20 @@ export interface StepperClient<EventMap extends Record<string, unknown>> {
    * A failed run resolves (with `status: "failed"`) rather than rejecting.
    */
   waitForRun<TOutput = unknown>(runId: string, opts?: WaitForRunOptions): Promise<RunResult<TOutput>>
+  /**
+   * Send an event and wait for every run it triggered, over one shared live stream. Resolves
+   * with the results by function name (`{}` if the event triggered no runs). Failed runs
+   * resolve with `status: "failed"`, as in `waitForRun`. `timeoutMs` counts from when the
+   * server accepted the event and rejects with `SendAndWaitTimeoutError`. Timing out or
+   * aborting stops the waiting, not the runs.
+   */
+  sendAndWait<E extends keyof EventMap>(
+    event: E,
+    data: EventMap[E],
+    opts?: WaitForRunOptions,
+  ): Promise<Record<string, RunResult>>
+  /** Receive the server's live updates. Returns a function that unsubscribes. */
+  subscribe(onMessage: (msg: StreamMessage) => void, opts?: SubscribeOptions): () => void
 }
 
 function parseSendEventResult(value: unknown): SendEventResult {
@@ -105,13 +162,6 @@ function parseSendEventResult(value: unknown): SendEventResult {
   if (!Array.isArray(value.runs)) throw new Error("Invalid server response")
   return { id: value.id, runs: value.runs }
 }
-
-const isRunUpdate = (msg: unknown, runId: string) =>
-  typeof msg === "object" &&
-  msg !== null &&
-  (msg as { type?: unknown }).type === "run.updated" &&
-  // null: a bulk change (bulk cancel/retry) that may include this run
-  ((msg as { runId?: unknown }).runId === runId || (msg as { runId?: unknown }).runId === null)
 
 const DEFAULT_TIMEOUT_MS = 5 * 60_000
 const DEFAULT_POLL_INTERVAL_MS = 5_000
@@ -135,106 +185,169 @@ export function createClient<
     return (await res.json()) as RunDetail<TOutput>
   }
 
-  const waitForRun = <TOutput>(runId: string, o: WaitForRunOptions = {}): Promise<RunResult<TOutput>> => {
+  const send = async (event: PropertyKey, data: unknown, signal?: AbortSignal): Promise<SendEventResult> => {
+    const res = await fetch(`${baseUrl}/api/events`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders },
+      body: JSON.stringify({ name: event, data }),
+      ...(signal ? { signal } : {}),
+    })
+    if (!res.ok) {
+      throw new Error(`Failed to send event "${String(event)}": ${res.status} ${await res.text()}`)
+    }
+    return parseSendEventResult(await res.json())
+  }
+
+  const subscribe = (onMessage: (msg: StreamMessage) => void, o: SubscribeOptions = {}): (() => void) => {
+    const stop = new AbortController()
+    // A throwing callback is an uncaught error, as with EventTarget, not a stream failure
+    const call = (fn: () => void) => {
+      if (stop.signal.aborted) return
+      try {
+        fn()
+      } catch (err) {
+        queueMicrotask(() => {
+          throw err
+        })
+      }
+    }
+    const listen = async () => {
+      const res = await fetch(`${baseUrl}/api/stream`, {
+        headers: { ...authHeaders, Accept: "text/event-stream" },
+        signal: stop.signal,
+      })
+      if (!res.ok || !res.body) throw new Error(`Failed to open stream: ${res.status} ${await res.text()}`)
+      call(() => o.onOpen?.())
+      for await (const msg of readSseJson(res.body)) {
+        if (stop.signal.aborted) return
+        call(() => onMessage(msg as StreamMessage))
+      }
+    }
+    listen().then(
+      () => call(() => o.onClose?.()),
+      (err: unknown) => call(() => o.onClose?.(err)),
+    )
+    return () => stop.abort()
+  }
+
+  /**
+   * Wait until every run in `runIds` is terminal, over one stream and one poll timer.
+   * `timeoutError` builds the rejection from what is known when time runs out.
+   */
+  const waitForRuns = (
+    runIds: ReadonlyArray<string>,
+    o: WaitForRunOptions,
+    timeoutError: (
+      timeoutMs: number,
+      lastStatus: ReadonlyMap<string, RunStatus>,
+      results: ReadonlyMap<string, RunResult>,
+    ) => Error,
+  ): Promise<ReadonlyMap<string, RunResult>> => {
     const timeoutMs = o.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const pollIntervalMs = o.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
-    // Aborted when we settle, so the stream, poll timer and in-flight fetches all stop
-    const done = new AbortController()
+    const results = new Map<string, RunResult>()
+    const lastStatus = new Map<string, RunStatus>()
 
-    return new Promise<RunResult<TOutput>>((resolve, reject) => {
-      let lastStatus: RunStatus | null = null
-      let settled = false
-      let timeout: ReturnType<typeof setTimeout> | undefined
-      let poller: ReturnType<typeof setInterval> | undefined
+    return new Promise((resolve, reject) => {
+      if (runIds.length === 0) return resolve(results)
+      if (o.signal?.aborted) return reject(o.signal.reason)
 
+      // Aborted when we settle, so in-flight fetches stop along with the stream and timers
+      const done = new AbortController()
       const settle = (fn: () => void) => {
-        if (settled) return
-        settled = true
+        if (done.signal.aborted) return
+        done.abort()
         clearTimeout(timeout)
         clearInterval(poller)
+        unsubscribe()
         o.signal?.removeEventListener("abort", onAbort)
-        done.abort()
         fn()
       }
 
-      // One fetch at a time; an update that arrives mid-fetch triggers exactly one more
-      let checking = false
-      let recheck = false
-      const check = async (): Promise<void> => {
-        if (settled) return
-        if (checking) {
-          recheck = true
+      // One fetch at a time per run; an update that arrives mid-fetch triggers exactly one more
+      const checking = new Set<string>()
+      const recheck = new Set<string>()
+      const check = async (runId: string): Promise<void> => {
+        if (done.signal.aborted || results.has(runId)) return
+        if (checking.has(runId)) {
+          recheck.add(runId)
           return
         }
-        checking = true
+        checking.add(runId)
         try {
           do {
-            recheck = false
-            const run = await getRun<TOutput>(runId, { signal: done.signal })
-            lastStatus = run.status
+            recheck.delete(runId)
+            const run = await getRun(runId, { signal: done.signal })
+            lastStatus.set(runId, run.status)
             if (isTerminalRunStatus(run.status)) {
-              const status = run.status as RunResult["status"]
-              return settle(() => resolve({ status, output: run.output, error: run.error }))
+              results.set(runId, { status: run.status as RunResult["status"], output: run.output, error: run.error })
+              if (runIds.every((id) => results.has(id))) settle(() => resolve(results))
+              return
             }
-          } while (recheck && !settled)
+          } while (recheck.has(runId) && !done.signal.aborted)
         } catch (err) {
-          if (settled) return
-          if (err instanceof RunNotFoundError) return settle(() => reject(err))
-          // Transient (network, 5xx): the next update or poll tries again
+          if (err instanceof RunNotFoundError) settle(() => reject(err))
+          // Otherwise transient (network, 5xx): the next update or poll tries again
         } finally {
-          checking = false
+          checking.delete(runId)
         }
       }
+      const checkAll = () => {
+        for (const runId of runIds) void check(runId)
+      }
 
-      const onAbort = () => settle(() => reject(o.signal!.reason ?? new Error("waitForRun aborted")))
-      if (o.signal?.aborted) return onAbort()
+      const onAbort = () => settle(() => reject(o.signal?.reason))
       o.signal?.addEventListener("abort", onAbort, { once: true })
-
-      timeout = setTimeout(() => settle(() => reject(new WaitForRunTimeoutError(runId, timeoutMs, lastStatus))), timeoutMs)
-      poller = setInterval(() => void check(), pollIntervalMs)
-
-      const listen = async () => {
-        try {
-          const res = await fetch(`${baseUrl}/api/stream`, {
-            headers: { ...authHeaders, Accept: "text/event-stream" },
-            signal: done.signal,
-          })
-          if (!res.ok || !res.body) {
-            // No live stream: polling alone decides
-            void check()
-            return
-          }
-          // Check once subscribed, so an update between "subscribe" and "check" can't be missed
-          void check()
-          for await (const msg of readSseJson(res.body)) {
-            if (settled) return
-            if (isRunUpdate(msg, runId)) void check()
-          }
-        } catch {
-          // Stream failed or was aborted on settle; polling keeps going until then
-          if (!settled) void check()
-        }
-      }
-      void listen()
+      const timeout = setTimeout(() => settle(() => reject(timeoutError(timeoutMs, lastStatus, results))), timeoutMs)
+      const poller = setInterval(checkAll, pollIntervalMs)
+      const unsubscribe = subscribe(
+        (msg) => {
+          if (msg.type !== "run.updated") return
+          if (msg.runId === null) checkAll()
+          else if (runIds.includes(msg.runId)) void check(msg.runId)
+        },
+        // Check once subscribed, so a run that finished before then can't be missed. Without
+        // a stream, check now and let polling carry on.
+        { onOpen: checkAll, onClose: checkAll },
+      )
     })
   }
 
   return {
-    async send(event, data) {
-      const res = await fetch(`${baseUrl}/api/events`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders },
-        body: JSON.stringify({ name: event, data }),
-      })
-
-      if (!res.ok) {
-        const body = await res.text()
-        throw new Error(`Failed to send event "${String(event)}": ${res.status} ${body}`)
-      }
-
-      return parseSendEventResult(await res.json())
-    },
+    send: (event, data) => send(event, data),
     getRun,
-    waitForRun,
+    async waitForRun<TOutput>(runId: string, o: WaitForRunOptions = {}) {
+      const results = await waitForRuns(
+        [runId],
+        o,
+        (timeoutMs, lastStatus) => new WaitForRunTimeoutError(runId, timeoutMs, lastStatus.get(runId) ?? null),
+      )
+      return results.get(runId) as RunResult<TOutput>
+    },
+    async sendAndWait(event, data, o = {}) {
+      const { id, runs } = await send(event, data, o.signal)
+      const byFunction = (results: ReadonlyMap<string, RunResult>) =>
+        Object.fromEntries(
+          runs.flatMap((r) => {
+            const result = results.get(r.runId)
+            return result ? [[r.functionName, result] as const] : []
+          }),
+        )
+      const results = await waitForRuns(
+        runs.map((r) => r.runId),
+        o,
+        (timeoutMs, lastStatus, finished) =>
+          new SendAndWaitTimeoutError(
+            id,
+            timeoutMs,
+            runs
+              .filter((r) => !finished.has(r.runId))
+              .map((r) => ({ ...r, lastStatus: lastStatus.get(r.runId) ?? null })),
+            byFunction(finished),
+          ),
+      )
+      return byFunction(results)
+    },
+    subscribe,
   }
 }

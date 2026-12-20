@@ -7,24 +7,30 @@ const PAGE_SIZE = 50
 export default async function EventsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ name?: string; page?: string }>
+  searchParams: Promise<{ name?: string; internal?: string; page?: string }>
 }) {
   const params = await searchParams
   const parsedPage = Number.parseInt(params.page ?? "1", 10)
   const page = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : 1
-  const events = await getEvents({
+  const hideInternal = params.internal === "hide"
+  // One extra row tells whether there is a next page
+  const rows = await getEvents({
     ...(params.name ? { name: params.name } : {}),
-    limit: PAGE_SIZE,
+    hideInternal,
+    limit: PAGE_SIZE + 1,
     offset: (page - 1) * PAGE_SIZE,
   }).catch(() => [])
-  const hasNext = events.length === PAGE_SIZE
-  const pageHref = (p: number) => {
+  const events = rows.slice(0, PAGE_SIZE)
+  const hasNext = rows.length > PAGE_SIZE
+  const href = (o: { name?: string | undefined; hideInternal: boolean; page?: number }) => {
     const q = new URLSearchParams()
-    if (params.name) q.set("name", params.name)
-    if (p > 1) q.set("page", String(p))
+    if (o.name) q.set("name", o.name)
+    if (o.hideInternal) q.set("internal", "hide")
+    if (o.page && o.page > 1) q.set("page", String(o.page))
     const qs = q.toString()
     return qs ? `/events?${qs}` : "/events"
   }
+  const pageHref = (p: number) => href({ name: params.name, hideInternal, page: p })
 
   return (
     <div className="space-y-6">
@@ -35,24 +41,44 @@ export default async function EventsPage({
             <LiveRefresh />
           </div>
           <p className="text-zinc-500 text-sm mt-0.5">
-            {params.name ? <>Filtered by name: <code className="font-mono">{params.name}</code></> : "All events, newest first"}
+            {params.name ? <>Filtered by name: <code className="font-mono">{params.name}</code></> : hideInternal ? "Your events, newest first" : "All events, newest first"}
             {page > 1 && ` · page ${page}`}
           </p>
         </div>
-        <form action="/events" className="flex items-center gap-2">
-          <input
-            name="name"
-            defaultValue={params.name ?? ""}
-            placeholder="Filter by event name"
-            className="text-xs bg-zinc-900 border border-zinc-800 rounded-md px-3 py-1.5 text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-600"
-          />
-          <button type="submit" className="text-xs px-3 py-1.5 rounded-md border border-zinc-700 text-zinc-400 hover:text-zinc-100">
-            Filter
-          </button>
-          {params.name && (
-            <a href="/events" className="text-xs text-zinc-500 hover:text-zinc-300">Clear</a>
-          )}
-        </form>
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-1 bg-zinc-900 border border-zinc-800 rounded-lg p-1">
+            {[
+              { label: "All", hide: false },
+              { label: "Hide internal", hide: true },
+            ].map(({ label, hide }) => (
+              <a
+                key={label}
+                href={href({ name: params.name, hideInternal: hide })}
+                title={hide ? "Hide events the runtime emits itself: stepwise/*, invoke/*, cron/*" : undefined}
+                className={`px-3 py-1 rounded text-xs transition-colors ${
+                  hideInternal === hide ? "bg-zinc-700 text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {label}
+              </a>
+            ))}
+          </div>
+          <form action="/events" className="flex items-center gap-2">
+            {hideInternal && <input type="hidden" name="internal" value="hide" />}
+            <input
+              name="name"
+              defaultValue={params.name ?? ""}
+              placeholder="Filter by event name"
+              className="text-xs bg-zinc-900 border border-zinc-800 rounded-md px-3 py-1.5 text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-600"
+            />
+            <button type="submit" className="text-xs px-3 py-1.5 rounded-md border border-zinc-700 text-zinc-400 hover:text-zinc-100">
+              Filter
+            </button>
+            {params.name && (
+              <a href={href({ hideInternal })} className="text-xs text-zinc-500 hover:text-zinc-300">Clear</a>
+            )}
+          </form>
+        </div>
       </div>
 
       <div className="border border-zinc-800 rounded-lg overflow-hidden">

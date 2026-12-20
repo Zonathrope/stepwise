@@ -1,8 +1,8 @@
-import { getRun } from "@/lib/api"
+import { getRun, getRunLifecycleEvents } from "@/lib/api"
 import { notFound } from "next/navigation"
 import { revalidatePath } from "next/cache"
 import { relativeTime, duration, absoluteTime } from "@/lib/utils"
-import { statusBadge, stepTextColor } from "@/lib/status-styles"
+import { statusBadge, statusDotColor, statusTextColor, stepTextColor } from "@/lib/status-styles"
 import { Check, X, Pause, Loader, Minus, Circle, Clock } from "lucide-react"
 import { LiveRefresh } from "@/components/live-refresh"
 
@@ -36,7 +36,10 @@ async function retryRun(runId: string) {
 
 export default async function RunDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params
-  const run = await getRun(id).catch(() => null)
+  const [run, lifecycleEvents] = await Promise.all([
+    getRun(id).catch(() => null),
+    getRunLifecycleEvents(id).catch(() => null),
+  ])
   if (!run) notFound()
 
   const canCancel = run.status === "pending" || run.status === "retrying" || run.status === "waiting"
@@ -62,7 +65,7 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
               {totalDuration && (
                 <span className="text-zinc-500 text-sm">· {totalDuration}</span>
               )}
-              <LiveRefresh runId={run.id} />
+              <LiveRefresh runIds={[run.id, ...(lifecycleEvents ?? []).flatMap((e) => e.runs.map((r) => r.id))]} />
             </div>
           </div>
           {canCancel && (
@@ -218,6 +221,48 @@ export default async function RunDetailPage({ params }: { params: Promise<{ id: 
           </div>
         )}
       </section>
+
+      {/* Lifecycle events and the notifier runs they created */}
+      {lifecycleEvents === null ? (
+        <p className="text-sm text-red-400">Could not load this run&apos;s notifications.</p>
+      ) : lifecycleEvents.length > 0 && (
+        <section className="border border-zinc-800 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 bg-zinc-900/50 border-b border-zinc-800">
+            <h2 className="text-xs font-medium text-zinc-500 uppercase tracking-wide">Notifications</h2>
+          </div>
+          <ul className="divide-y divide-zinc-800/60">
+            {lifecycleEvents.map((event) => (
+              <li key={event.id} className="px-4 py-3 space-y-2">
+                <div className="flex items-center justify-between gap-4">
+                  <a
+                    href={`/events/${encodeURIComponent(event.id)}`}
+                    className="text-xs text-indigo-300 bg-indigo-950/50 px-1.5 py-0.5 rounded font-mono hover:text-indigo-200 truncate"
+                  >
+                    {event.name}
+                  </a>
+                  <span className="text-xs text-zinc-500 tabular-nums flex-shrink-0" title={absoluteTime(event.timestamp)}>
+                    {relativeTime(event.timestamp)}
+                  </span>
+                </div>
+                <ul className="space-y-1.5">
+                  {event.runs.map((r) => (
+                    <li key={r.id}>
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${statusDotColor(r.status)}`} />
+                        <a href={`/runs/${r.id}`} className="font-medium text-sm text-zinc-100 hover:text-indigo-300 truncate">
+                          {r.functionName}
+                        </a>
+                        <span className={`text-xs ${statusTextColor(r.status)}`}>{r.status}</span>
+                      </div>
+                      {r.error && <p className="ml-[18px] mt-1 text-xs text-red-300 font-mono break-words">{r.error}</p>}
+                    </li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {/* Metadata */}
       <section className="border border-zinc-800 rounded-lg overflow-hidden">

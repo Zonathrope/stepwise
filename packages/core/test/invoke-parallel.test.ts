@@ -7,7 +7,7 @@ import {
   defineFunction,
   dispatchEvent,
   executeRun,
-  notifyInvoker,
+  finishRun,
   type RunRecord,
   type StepperFunction,
 } from "../src/index.js"
@@ -148,13 +148,7 @@ describe("step.invoke", () => {
     await t.run(executeRun(runId))
     const [c] = await t.runsOf("square")
     // What the cancel endpoint does
-    await t.run(
-      Effect.gen(function* () {
-        const storage = yield* Storage
-        yield* storage.transitionRun(c!.id, ["pending"], { status: "cancelled" })
-        yield* notifyInvoker(c!.id, c!.eventId, "square", { status: "cancelled", output: null, error: "cancelled" })
-      }),
-    )
+    await t.run(finishRun(c!, ["pending"], { status: "cancelled" }))
     await t.drain()
     const p = await t.get(runId)
     expect(p.status).toBe("failed")

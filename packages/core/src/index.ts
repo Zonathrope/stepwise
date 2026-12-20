@@ -1,6 +1,7 @@
 export * from "./schema.js"
 export * from "./errors.js"
 export * from "./storage.js"
+export * from "./filter.js"
 export * from "./function.js"
 export * from "./registry.js"
 export * from "./backoff.js"

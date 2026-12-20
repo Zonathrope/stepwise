@@ -8,8 +8,8 @@ import {
   Storage,
   defineFunction,
   dispatchEvent,
-  emitLifecycleEvent,
   executeRun,
+  finishRun,
   lifecycleEventId,
   type EventPayload,
   type RunCompletedEventData,
@@ -26,7 +26,6 @@ const setup = (fns: StepperFunction<any, any, never>[]) => {
   const get = (id: string) => run(Effect.flatMap(Storage, (s) => s.getRun(id)).pipe(Effect.map(Option.getOrThrow)))
   const runsOf = (functionName: string) => run(Effect.flatMap(Storage, (s) => s.listRuns({ functionName })))
   const eventsNamed = (name: string) => run(Effect.flatMap(Storage, (s) => s.listEvents({ name })))
-  const getEvent = (id: string) => run(Effect.flatMap(Storage, (s) => s.getEvent(id)).pipe(Effect.map(Option.getOrThrow)))
   /** Act like a worker: execute every pickup-eligible run until nothing is left. */
   const drain = async (max = 100) => {
     for (let i = 0; i < max; i++) {
@@ -36,7 +35,7 @@ const setup = (fns: StepperFunction<any, any, never>[]) => {
     }
     throw new Error("runs did not settle")
   }
-  return { run, send, get, runsOf, eventsNamed, getEvent, drain }
+  return { run, send, get, runsOf, eventsNamed, drain }
 }
 
 const double = defineFunction<{ n: number }>({
@@ -160,14 +159,13 @@ describe("run lifecycle events", () => {
     await t.drain()
 
     const run = await t.get(runId)
-    const event = await t.getEvent(run.eventId)
+    await t.run(Effect.flatMap(Storage, (s) => s.updateRun(runId, { status: "running" })))
     const again = await t.run(
-      emitLifecycleEvent(run, event, { status: "completed", output: null }, Option.getOrThrow(run.completedAt)),
+      finishRun(run, ["running"], { status: "completed", output: null }, {}, Option.getOrThrow(run.completedAt)),
     )
     await t.drain()
 
-    const [original] = await t.runsOf("on-completed")
-    expect(again).toEqual([{ runId: original!.id, functionName: "on-completed" }])
+    expect(again).toEqual({ transitioned: true, dispatched: [] })
     expect(await t.runsOf("on-completed")).toHaveLength(1)
     expect(seen).toHaveLength(1)
   })
