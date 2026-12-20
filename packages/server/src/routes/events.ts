@@ -16,7 +16,7 @@ import { serializeRun } from "./runs.js"
 
 export const eventsRouter = new Hono<ServerEnv>()
 
-const serializeEvent = (event: EventPayload) => ({
+export const serializeEvent = (event: EventPayload) => ({
   id: event.id,
   name: event.name,
   data: event.data,
@@ -108,11 +108,18 @@ eventsRouter.get("/", async (c) => {
   const name = c.req.query("name")
   const limit = Number(c.req.query("limit") ?? 50)
   const offset = Number(c.req.query("offset") ?? 0)
+  // ?internal=false hides the events the runtime emits itself (stepwise/*, invoke/*, cron/*)
+  const hideInternal = c.req.query("internal") === "false"
 
   const result = await Effect.runPromiseExit(
     Effect.gen(function* () {
       const storage = yield* Storage
-      const events = yield* storage.listEvents({ ...(name ? { name } : {}), limit, offset })
+      const events = yield* storage.listEvents({
+        ...(name ? { name } : {}),
+        ...(hideInternal ? { excludeNamePrefixes: INTERNAL_EVENT_PREFIXES } : {}),
+        limit,
+        offset,
+      })
       return yield* Effect.forEach(
         events,
         (event) =>

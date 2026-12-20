@@ -17,6 +17,10 @@ const result = await client.waitForRun(runs[0].runId, { timeoutMs: 60_000 })
 if (result.status === "completed") console.log(result.output)
 else console.error(result.status, result.error)
 
+// Send an event and wait for every run it triggers
+const results = await client.sendAndWait("user.created", { id: "u1" }, { timeoutMs: 60_000 })
+results["send-welcome"]?.status // keyed by function name
+
 // Or fetch it once, with its steps
 const run = await client.getRun(runs[0].runId)
 ```
@@ -26,6 +30,21 @@ const run = await client.getRun(runs[0].runId)
 A failed run resolves with `status: "failed"`. It rejects only with `WaitForRunTimeoutError`
 (default timeout 5 minutes; the error carries `lastStatus`), `RunNotFoundError`, or the
 `signal`'s abort reason.
+
+`sendAndWait` takes the same options and behaves the same way for all of the event's runs, over
+a single stream. It resolves to `{}` if the event triggered no runs. `timeoutMs` counts from when
+the server accepted the event; on timeout it rejects with `SendAndWaitTimeoutError`, which carries
+the `eventId`, the `pending` runs and the `results` of those that finished. Timing out or aborting
+does not stop the runs.
+
+`subscribe` gives you the live stream itself, e.g. for a CLI or dashboard:
+
+```ts
+const unsubscribe = client.subscribe(
+  (msg) => { if (msg.type === "run.updated") console.log(msg.runId ?? "bulk change") },
+  { onClose: (error) => console.error("stream ended", error) }, // it does not reconnect by itself
+)
+```
 
 ## Notifications for finished runs
 

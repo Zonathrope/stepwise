@@ -8,10 +8,10 @@ type SseMessage = { type?: string; runId?: string | null; runIds?: string[] }
 
 /**
  * Re-render the current server component page when relevant SSE messages arrive.
- * With `runId`, only that run's updates (and bulk updates) trigger a refresh; otherwise any
+ * With `runIds`, only those runs' updates (and bulk updates) trigger a refresh; otherwise any
  * run update or dispatched event does. Refreshes are debounced to absorb bursts.
  */
-export function LiveRefresh({ runId }: { runId?: string }) {
+export function LiveRefresh({ runIds }: { runIds?: string[] }) {
   const router = useRouter()
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -19,8 +19,8 @@ export function LiveRefresh({ runId }: { runId?: string }) {
     const msg = raw as SseMessage
     const relevant =
       msg.type === "run.updated"
-        ? !runId || !msg.runId || msg.runId === runId
-        : msg.type === "event.dispatched" && !runId
+        ? !runIds || !msg.runId || runIds.includes(msg.runId)
+        : msg.type === "event.dispatched" && !runIds
     if (!relevant) return
     if (timer.current) clearTimeout(timer.current)
     timer.current = setTimeout(() => router.refresh(), 300)

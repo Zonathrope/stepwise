@@ -114,9 +114,20 @@ export interface EventDetail extends Omit<EventSummary, "runCount"> {
   runs: RunSummary[]
 }
 
-export async function getEvents(opts?: { name?: string; limit?: number; offset?: number }): Promise<EventSummary[]> {
+/** The lifecycle events (`stepwise/run.*`) a run emitted, newest first, with the notifier runs each created. */
+export async function getRunLifecycleEvents(id: string): Promise<EventDetail[]> {
+  const res = await fetch(`${SERVER_URL}/api/runs/${id}/lifecycle-events`, {
+    cache: "no-store",
+    headers: authHeaders(),
+  })
+  if (!res.ok) throw new Error(`Failed to fetch lifecycle events: ${res.status}`)
+  return res.json()
+}
+
+export async function getEvents(opts?: { name?: string; hideInternal?: boolean; limit?: number; offset?: number }): Promise<EventSummary[]> {
   const params = new URLSearchParams()
   if (opts?.name) params.set("name", opts.name)
+  if (opts?.hideInternal) params.set("internal", "false")
   if (opts?.limit) params.set("limit", String(opts.limit))
   if (opts?.offset) params.set("offset", String(opts.offset))
 
