@@ -17,7 +17,20 @@ export class RunNotFoundError extends Data.TaggedError("RunNotFoundError")<{
 
 export class StorageError extends Data.TaggedError("StorageError")<{
   cause: unknown
+  /** The data itself can't be stored, so repeating the same write can never succeed. */
+  unstorable?: boolean
 }> {}
+
+/** A handler's success value can't be stored as the run's output, so the run fails. */
+export class RunOutputError extends Data.TaggedError("RunOutputError")<{
+  functionName: string
+  cause: unknown
+}> {
+  override get message() {
+    const detail = this.cause instanceof Error ? this.cause.message : String(this.cause)
+    return `the output of "${this.functionName}" can't be stored: ${detail}`
+  }
+}
 
 export class MaxAttemptsExceededError extends Data.TaggedError("MaxAttemptsExceededError")<{
   stepName: string

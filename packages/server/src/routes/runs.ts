@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono"
 import { sql } from "drizzle-orm"
 import { Effect, Layer, Option, Schema } from "effect"
-import { emitLifecycleEvent, notifyInvoker, Registry, Storage, RunStatus } from "@integration-stepper/core"
+import { finishRun, Registry, Storage, RunStatus } from "@integration-stepper/core"
 import type { RunRecord, StepRecord } from "@integration-stepper/core"
 import type { ServerEnv } from "../types.js"
 import { notifyRunUpdate } from "../run-updates.js"
@@ -94,28 +94,12 @@ runsRouter.get("/:id", async (c) => {
 const cancelOne = (runId: string) =>
   Effect.gen(function* () {
     const storage = yield* Storage
-    const cancelledAt = new Date()
-    // Single atomic conditional UPDATE: avoids the check-then-update race with workers.
-    const cancelled = yield* storage.transitionRun(runId, ["pending", "retrying", "waiting"], {
-      status: "cancelled",
-      completedAt: Option.some(cancelledAt),
-    })
-    if (cancelled) {
-      const run = yield* storage.getRun(runId)
-      if (Option.isSome(run)) {
-        // A run started by step.invoke: let the invoking run fail its step instead of waiting forever
-        yield* notifyInvoker(runId, run.value.eventId, run.value.functionName, {
-          status: "cancelled",
-          output: null,
-          error: "cancelled",
-        })
-        const event = yield* storage.getEvent(run.value.eventId)
-        if (Option.isSome(event)) {
-          yield* emitLifecycleEvent(run.value, event.value, { status: "cancelled" }, cancelledAt)
-        }
-      }
-    }
-    return cancelled
+    const run = yield* storage.getRun(runId)
+    if (Option.isNone(run)) return false
+    // One atomic conditional write: no check-then-update race with workers, and the lifecycle
+    // event and (for a run started by step.invoke) the parent's result can't be lost.
+    const { transitioned } = yield* finishRun(run.value, ["pending", "retrying", "waiting"], { status: "cancelled" })
+    return transitioned
   })
 
 const retryOne = (runId: string) =>

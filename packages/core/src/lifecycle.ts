@@ -1,11 +1,13 @@
 import { Effect, Option } from "effect"
-import type { EventPayload, RunRecord } from "./schema.js"
-import { Storage } from "./storage.js"
+import type { EventPayload, RunRecord, RunStatus } from "./schema.js"
+import { Storage, type CompleteRunResult, type TerminalEvent } from "./storage.js"
 import { Registry } from "./registry.js"
-import { dispatchEvent } from "./executor.js"
+import { planEventRuns } from "./executor.js"
+import type { StorageError } from "./errors.js"
+import { INVOKE_RESULT_EVENT, invokeResultEventId, invokingRunId, type InvokeResultData } from "./step-context.js"
 
 /**
- * Run lifecycle events: when a run reaches a terminal state the executor dispatches one of
+ * Run lifecycle events: when a run reaches a terminal state `finishRun` stores one of
  * these as an ordinary event, so notifications (Slack, webhooks, email, ...) are just
  * functions triggered by them, with normal steps and retries. See docs/adr/0004.
  */
@@ -87,10 +89,8 @@ export const hasLifecycleOrigin = (event: EventPayload) =>
     let current: EventPayload = event
     for (let depth = 0; depth < MAX_INVOKE_DEPTH; depth++) {
       if (isReservedEventName(current.name)) return true
-      // invoke:<parentRunId>:<stepKey>; run ids are UUIDs, so the second segment is the parent
-      if (!current.id.startsWith("invoke:")) return false
-      const parentRunId = current.id.split(":")[1]
-      if (!parentRunId) return false
+      const parentRunId = invokingRunId(current.id)
+      if (parentRunId === null) return false
       const parent = yield* storage.getRun(parentRunId)
       if (Option.isNone(parent)) return false
       const parentEvent = yield* storage.getEvent(parent.value.eventId)
@@ -101,23 +101,24 @@ export const hasLifecycleOrigin = (event: EventPayload) =>
     return true
   })
 
+type FinishedRun = Pick<RunRecord, "id" | "functionName" | "eventId">
+
 /**
- * Dispatch the lifecycle event for a run that just reached a terminal state. Does nothing if
- * no registered function listens for it, or if the run itself has a lifecycle origin.
- * Never fails: a dispatch error (e.g. a listener's schema rejecting the data) is logged.
- * Returns the runs it created, so the caller can wake workers.
+ * The lifecycle event for a run reaching a terminal state, with the runs it triggers. Null if no
+ * registered function would run for it (none listens, or every `if` filter excludes it), or if
+ * the run itself has a lifecycle origin. A listener's schema rejecting the data is logged and
+ * drops the event; only a storage error fails.
  */
-export const emitLifecycleEvent = (
-  run: Pick<RunRecord, "id" | "functionName" | "eventId">,
-  event: EventPayload,
+const planLifecycleEvent = (
+  run: FinishedRun,
   result: RunLifecycleResult,
   completedAt: Date,
-) =>
+): Effect.Effect<TerminalEvent | null, StorageError, Storage | Registry> =>
   Effect.gen(function* () {
+    const storage = yield* Storage
     const registry = yield* Registry
     const name = EVENT_FOR_STATUS[result.status]
-    if (registry.getByEvent(name).length === 0) return []
-    if (yield* hasLifecycleOrigin(event)) return []
+    if (registry.getByEvent(name).length === 0) return null
 
     const base = { runId: run.id, functionName: run.functionName, eventId: run.eventId }
     const data: RunCompletedEventData | RunFailedEventData | RunCancelledEventData =
@@ -126,17 +127,70 @@ export const emitLifecycleEvent = (
         : result.status === "failed"
           ? { ...base, error: result.error }
           : base
-
-    return yield* dispatchEvent({
+    const event: EventPayload = {
       id: lifecycleEventId(run.id, result.status, completedAt),
       name,
       data,
       timestamp: completedAt,
-    })
-  }).pipe(
-    Effect.catchAllCause((cause) =>
-      Effect.logError(`Failed to emit lifecycle event for run ${run.id}`, cause).pipe(
-        Effect.as([] as Array<{ runId: string; functionName: string }>),
+    }
+
+    // Origin first: a listener's schema must not be consulted (and logged) for excluded runs
+    const trigger = yield* storage.getEvent(run.eventId)
+    if (Option.isNone(trigger) || (yield* hasLifecycleOrigin(trigger.value))) return null
+
+    const runs = yield* planEventRuns(event).pipe(
+      Effect.catchAllCause((cause) =>
+        Effect.logError(`Failed to emit lifecycle event for run ${run.id}`, cause).pipe(Effect.as([] as RunRecord[])),
       ),
-    ),
-  )
+    )
+    return runs.length > 0 ? { event, runs } : null
+  })
+
+/** The `invoke/result` event reporting a run's result to the run that invoked it, if any did. */
+const planInvokeResult = (run: FinishedRun, result: RunLifecycleResult, completedAt: Date): TerminalEvent | null => {
+  const parentRunId = invokingRunId(run.eventId)
+  if (parentRunId === null) return null
+  const data: InvokeResultData = {
+    childRunId: run.id,
+    functionName: run.functionName,
+    status: result.status,
+    output: result.status === "completed" ? (result.output ?? null) : null,
+    error: result.status === "failed" ? result.error : result.status === "cancelled" ? "cancelled" : null,
+  }
+  return {
+    event: { id: invokeResultEventId(run.id), name: INVOKE_RESULT_EVENT, data, timestamp: completedAt },
+    runs: [],
+    parentRunId,
+  }
+}
+
+/**
+ * Move a run from one of the `from` statuses to a terminal one and, in the same atomic write,
+ * store its lifecycle event (with the runs it triggers) and its `step.invoke` result (resuming
+ * the invoking run). Does nothing if the run is no longer in `from`, so each transition is
+ * announced exactly once. The caller should wake workers for the `dispatched` runs.
+ */
+export const finishRun = (
+  run: FinishedRun,
+  from: ReadonlyArray<RunStatus>,
+  result: RunLifecycleResult,
+  extra: Partial<Pick<RunRecord, "waitingFor" | "stepJournal">> = {},
+  completedAt: Date = new Date(),
+): Effect.Effect<CompleteRunResult, StorageError, Storage | Registry> =>
+  Effect.gen(function* () {
+    const storage = yield* Storage
+    const lifecycleEvent = yield* planLifecycleEvent(run, result, completedAt)
+    const invokeResult = planInvokeResult(run, result, completedAt)
+    return yield* storage.completeRun(
+      run.id,
+      from,
+      {
+        ...extra,
+        status: result.status,
+        completedAt: Option.some(completedAt),
+        ...(result.status === "completed" ? { output: Option.fromNullable(result.output) } : {}),
+        ...(result.status === "failed" ? { error: Option.some(result.error) } : {}),
+      },
+      [invokeResult, lifecycleEvent].filter((e) => e !== null),
+    )
+  })
