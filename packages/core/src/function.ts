@@ -4,6 +4,7 @@ import type { EventPayload } from "./schema.js"
 import type { StepperPark } from "./errors.js"
 import { validateConcurrency, type ConcurrencyOption } from "./concurrency.js"
 import { parseCron } from "./cron.js"
+import { validateTriggerFilter, type EventFilter } from "./filter.js"
 
 /**
  * A handler's success value becomes the run's `output` once the run completes, so it should be
@@ -84,12 +85,17 @@ interface StepperFunctionBase<TData, TError, TRequirements> {
 /**
  * A function is triggered either by an event name or by a 5-field UTC cron schedule
  * (e.g. `"0 * * * *"`), never both.
+ *
+ * `if` narrows an event trigger: no run is created unless every dotted path into the event equals
+ * its value, e.g. `{ event: "stepwise/run.failed", if: { "data.functionName": "charge" } }`.
+ * Paths start with `data.`, like a concurrency `key` (and unlike `step.waitForEvent`'s `match`,
+ * which is relative to `event.data`). It applies to events only, not to `step.invoke`.
  */
 export type StepperFunction<TData = unknown, TError = never, TRequirements = never> =
   StepperFunctionBase<TData, TError, TRequirements> &
     (
-      | { readonly event: string; readonly cron?: undefined }
-      | { readonly cron: string; readonly event?: undefined }
+      | { readonly event: string; readonly if?: EventFilter | undefined; readonly cron?: undefined }
+      | { readonly cron: string; readonly event?: undefined; readonly if?: undefined }
     )
 
 export const defineFunction = <TData = unknown, TError = never, TRequirements = never>(
@@ -97,11 +103,16 @@ export const defineFunction = <TData = unknown, TError = never, TRequirements = 
 ): StepperFunction<TData, TError, TRequirements> => {
   const hasEvent = typeof def.event === "string"
   const hasCron = typeof def.cron === "string"
+  const filter: EventFilter | undefined = def.if
   if (hasEvent === hasCron) {
     throw new Error(`Function "${def.name}" must define exactly one of "event" or "cron"`)
   }
   // Fail fast on a malformed schedule instead of at the first scheduler tick
   if (hasCron) parseCron(def.cron!)
+  if (hasCron && filter !== undefined) {
+    throw new Error(`Function "${def.name}": "if" filters events and cannot be combined with "cron"`)
+  }
+  validateTriggerFilter(def.name, filter)
   validateConcurrency(def.name, def.concurrency)
   return def
 }

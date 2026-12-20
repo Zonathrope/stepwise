@@ -1,6 +1,26 @@
 import { Context, Effect, Layer, Option } from "effect"
 import type { EventPayload, RunRecord, StepRecord, RunStatus } from "./schema.js"
 import { StorageError } from "./errors.js"
+import { eventMatchesWait } from "./filter.js"
+
+/** An event stored together with a run's terminal transition (see `Storage.completeRun`). */
+export interface TerminalEvent {
+  readonly event: EventPayload
+  /** Runs the event triggers. */
+  readonly runs: ReadonlyArray<RunRecord>
+  /**
+   * Set for a `step.invoke` result: the invoking run, the only one that can be waiting for it.
+   * Otherwise every waiting run whose filter matches the event is resumed.
+   */
+  readonly parentRunId?: string
+}
+
+export interface CompleteRunResult {
+  /** False if the run's status was not in `from`; nothing was written. */
+  readonly transitioned: boolean
+  /** Runs created by the events (none for an event id that already existed). */
+  readonly dispatched: ReadonlyArray<{ runId: string; functionName: string }>
+}
 
 export interface Storage {
   readonly saveEvent: (event: EventPayload) => Effect.Effect<void, StorageError>
@@ -36,6 +56,22 @@ export interface Storage {
     from: ReadonlyArray<RunStatus>,
     patch: Partial<Pick<RunRecord, "status" | "completedAt" | "error" | "retryAfter" | "waitingFor" | "output" | "stepJournal">>,
   ) => Effect.Effect<boolean, StorageError>
+  /**
+   * Move a run to a terminal status and store the events announcing it, as one atomic write:
+   * `transitionRun`, then for each event insert it with its runs (skipped if its id already
+   * exists) and resume the waiting runs it satisfies. If the transition doesn't apply, nothing
+   * is written; if anything fails, the transition is rolled back too, so a run is never
+   * terminal with its events missing.
+   *
+   * An invoking run may be parking on the result concurrently. Implementations must make sure
+   * that either this call sees it `waiting`, or it sees the stored event after it has parked.
+   */
+  readonly completeRun: (
+    id: string,
+    from: ReadonlyArray<RunStatus>,
+    patch: Partial<Pick<RunRecord, "status" | "completedAt" | "error" | "retryAfter" | "waitingFor" | "output" | "stepJournal">>,
+    events: ReadonlyArray<TerminalEvent>,
+  ) => Effect.Effect<CompleteRunResult, StorageError>
   readonly getRun: (id: string) => Effect.Effect<Option.Option<RunRecord>, StorageError>
   readonly listRuns: (opts?: {
     functionName?: string
@@ -85,6 +121,27 @@ export const InMemoryStorageLive = Layer.sync(Storage, () => {
 
   const wrap = <A>(f: () => A): Effect.Effect<A, StorageError> =>
     Effect.try({ try: f, catch: (cause) => new StorageError({ cause }) })
+
+  const resume = (runId: string, stepName: string, output: unknown): boolean => {
+    const run = runs.get(runId)
+    if (!run || run.status !== "waiting") return false
+    const step = Array.from(steps.values()).find((s) => s.runId === runId && s.name === stepName)
+    if (step) {
+      steps.set(step.id, {
+        ...step,
+        status: "completed",
+        completedAt: Option.some(new Date()),
+        output: Option.some(output),
+      })
+    }
+    runs.set(runId, {
+      ...run,
+      status: "pending",
+      retryAfter: Option.none(),
+      waitingFor: Option.none(),
+    })
+    return true
+  }
 
   return Storage.of({
     saveEvent: (event) => wrap(() => { events.set(event.id, event) }),
@@ -138,6 +195,40 @@ export const InMemoryStorageLive = Layer.sync(Storage, () => {
         runs.set(id, { ...existing, ...patch } as RunRecord)
         return true
       }),
+    completeRun: (id, from, patch, newEvents) =>
+      wrap(() => {
+        const existing = runs.get(id)
+        if (!existing || !from.includes(existing.status)) return { transitioned: false, dispatched: [] }
+
+        // Do everything that can throw before the first write, so a failure leaves no partial state
+        const inserts = newEvents.filter((e) => !events.has(e.event.id))
+        for (const r of inserts.flatMap((e) => e.runs)) {
+          if (runs.has(r.id)) throw new Error(`Run already exists: ${r.id}`)
+        }
+        const resumes = newEvents.flatMap(({ event, parentRunId }) => {
+          if (parentRunId === undefined && events.has(event.id)) return []
+          return Array.from(runs.values()).flatMap((r) =>
+            r.id !== id &&
+            (parentRunId === undefined || r.id === parentRunId) &&
+            r.status === "waiting" &&
+            Option.isSome(r.waitingFor) &&
+            eventMatchesWait(event, r.waitingFor.value)
+              ? [{ runId: r.id, stepName: r.waitingFor.value.stepName, event }]
+              : [],
+          )
+        })
+
+        runs.set(id, { ...existing, ...patch } as RunRecord)
+        for (const e of inserts) {
+          events.set(e.event.id, e.event)
+          for (const r of e.runs) runs.set(r.id, r)
+        }
+        for (const r of resumes) resume(r.runId, r.stepName, r.event)
+        return {
+          transitioned: true,
+          dispatched: inserts.flatMap((e) => e.runs.map((r) => ({ runId: r.id, functionName: r.functionName }))),
+        }
+      }),
     getRun: (id) => wrap(() => Option.fromNullable(runs.get(id))),
     listRuns: (opts) =>
       wrap(() => {
@@ -177,27 +268,7 @@ export const InMemoryStorageLive = Layer.sync(Storage, () => {
             r.waitingFor.value.event === eventName,
         ),
       ),
-    resumeWaitingRun: (runId, stepName, output) =>
-      wrap(() => {
-        const run = runs.get(runId)
-        if (!run || run.status !== "waiting") return false
-        const step = Array.from(steps.values()).find((s) => s.runId === runId && s.name === stepName)
-        if (step) {
-          steps.set(step.id, {
-            ...step,
-            status: "completed",
-            completedAt: Option.some(new Date()),
-            output: Option.some(output),
-          })
-        }
-        runs.set(runId, {
-          ...run,
-          status: "pending",
-          retryAfter: Option.none(),
-          waitingFor: Option.none(),
-        })
-        return true
-      }),
+    resumeWaitingRun: (runId, stepName, output) => wrap(() => resume(runId, stepName, output)),
 
     countRuns: (opts) =>
       wrap(() =>

@@ -51,6 +51,10 @@ export interface InvokeResultData {
 export const INVOKE_RESULT_EVENT = "invoke/result"
 /** Deterministic id of the event that starts the run invoked by `parentRunId`'s step `stepKey`. */
 export const invokeEventId = (parentRunId: string, stepKey: string) => `invoke:${parentRunId}:${stepKey}`
+/** The run that invoked the run started by event `eventId`, or null if it wasn't started by `step.invoke`. */
+export const invokingRunId = (eventId: string): string | null =>
+  // Run ids are UUIDs (no colons), so the second segment is the parent
+  eventId.startsWith("invoke:") ? eventId.split(":")[1] || null : null
 export const invokeResultEventId = (childRunId: string) => `invoke-result:${childRunId}`
 
 /** A group of named steps for `step.parallel`: each value is a step body, as for `step.run`. */
