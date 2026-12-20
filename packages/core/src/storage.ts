@@ -5,9 +5,14 @@ import { StorageError } from "./errors.js"
 export interface Storage {
   readonly saveEvent: (event: EventPayload) => Effect.Effect<void, StorageError>
   readonly getEvent: (id: string) => Effect.Effect<Option.Option<EventPayload>, StorageError>
-  /** Events newest first, optionally filtered by exact name. */
+  /** Events newest first, optionally filtered. */
   readonly listEvents: (opts?: {
+    /** Exact event name. */
     name?: string
+    /** Leave out events whose name starts with any of these. */
+    excludeNamePrefixes?: ReadonlyArray<string>
+    /** Only the lifecycle events (`lifecycle:<runId>:...`) emitted for this run. */
+    lifecycleOfRun?: string
     limit?: number
     offset?: number
   }) => Effect.Effect<EventPayload[], StorageError>
@@ -93,6 +98,9 @@ export const InMemoryStorageLive = Layer.sync(Storage, () => {
       wrap(() => {
         let all = Array.from(events.values())
         if (opts?.name) all = all.filter((e) => e.name === opts.name)
+        const excluded = opts?.excludeNamePrefixes ?? []
+        all = all.filter((e) => !excluded.some((p) => e.name.startsWith(p)))
+        if (opts?.lifecycleOfRun) all = all.filter((e) => e.id.startsWith(`lifecycle:${opts.lifecycleOfRun}:`))
         all.sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
         const offset = opts?.offset ?? 0
         return all.slice(offset, offset + (opts?.limit ?? 50))

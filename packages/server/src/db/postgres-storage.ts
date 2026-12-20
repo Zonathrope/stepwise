@@ -1,6 +1,6 @@
 import { Effect, Layer, Option } from "effect"
 import { eq, and, inArray, isNull, isNotNull, lte, or, sql, desc, count } from "drizzle-orm"
-import { Storage, StorageError, type EventPayload, type RunRecord, type StepRecord, type RunStatus, type WaitingFor } from "@integration-stepper/core"
+import { RUN_CANCELLED_EVENT, RUN_COMPLETED_EVENT, RUN_FAILED_EVENT, Storage, StorageError, type EventPayload, type RunRecord, type StepRecord, type RunStatus, type WaitingFor } from "@integration-stepper/core"
 import type { Db } from "./client.js"
 import * as schema from "./schema.js"
 
@@ -86,9 +86,24 @@ export const PostgresStorageLive = (db: Db) =>
       listEvents: (opts) =>
         Effect.tryPromise({
           try: async () => {
-            const base = db.select().from(schema.events)
-            const rows = await (opts?.name ? base.where(eq(schema.events.name, opts.name)) : base)
-              .orderBy(desc(schema.events.timestamp))
+            const rows = await db
+              .select()
+              .from(schema.events)
+              .where(
+                and(
+                  opts?.name ? eq(schema.events.name, opts.name) : undefined,
+                  ...(opts?.excludeNamePrefixes ?? []).map((p) => sql`NOT starts_with(${schema.events.name}, ${p})`),
+                  ...(opts?.lifecycleOfRun
+                    ? [
+                        // The names let events_name_idx narrow the scan; the id prefix has no usable index
+                        inArray(schema.events.name, [RUN_COMPLETED_EVENT, RUN_FAILED_EVENT, RUN_CANCELLED_EVENT]),
+                        sql`starts_with(${schema.events.id}, ${`lifecycle:${opts.lifecycleOfRun}:`})`,
+                      ]
+                    : []),
+                ),
+              )
+              // id breaks timestamp ties, so paging never repeats or skips an event
+              .orderBy(desc(schema.events.timestamp), desc(schema.events.id))
               .limit(opts?.limit ?? 50)
               .offset(opts?.offset ?? 0)
             return rows.map(toEventPayload)

@@ -5,6 +5,7 @@ import { emitLifecycleEvent, notifyInvoker, Registry, Storage, RunStatus } from 
 import type { RunRecord, StepRecord } from "@integration-stepper/core"
 import type { ServerEnv } from "../types.js"
 import { notifyRunUpdate } from "../run-updates.js"
+import { serializeEvent } from "./events.js"
 
 export const runsRouter = new Hono<ServerEnv>()
 
@@ -89,6 +90,35 @@ runsRouter.get("/:id", async (c) => {
     ...serializeRun(run.value),
     steps: steps.map(serializeStep),
   })
+})
+
+/** The run's lifecycle events, newest first (a retried run can have several), each with the runs it created. */
+runsRouter.get("/:id/lifecycle-events", async (c) => {
+  const runId = c.req.param("id")
+
+  const program = Effect.gen(function* () {
+    const storage = yield* Storage
+    if (Option.isNone(yield* storage.getRun(runId))) return null
+    const events = yield* storage.listEvents({ lifecycleOfRun: runId })
+    return yield* Effect.forEach(
+      events,
+      (event) =>
+        storage.listRuns({ eventId: event.id }).pipe(
+          Effect.map((runs) => ({ ...serializeEvent(event), runs: runs.map(serializeRun) })),
+        ),
+      { concurrency: 10 },
+    )
+  })
+
+  const result = await Effect.runPromiseExit(
+    program.pipe(Effect.provide(c.get("storageLayer"))),
+  )
+
+  if (result._tag === "Failure") {
+    return c.json({ error: "Failed to list lifecycle events" }, 500)
+  }
+  if (result.value === null) return c.json({ error: "Run not found" }, 404)
+  return c.json(result.value)
 })
 
 const cancelOne = (runId: string) =>

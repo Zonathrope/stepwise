@@ -113,9 +113,10 @@ HTTP API:
 - `POST /api/events` — idempotent (duplicate `id` returns `200`); returns `{ id, runs: [{runId, functionName}] }`; fires `NOTIFY stepper_runs`; `400` for runtime-reserved names (`stepwise/*`, `invoke/*`, `cron/*`)
 - `GET /api/runs` — filterable by `functionName`, `status`, `limit`, `offset`
 - `GET /api/runs/:id` — run detail with step list; includes `retryAfter` and `output`
+- `GET /api/runs/:id/lifecycle-events` — the run's `stepwise/run.*` events newest first, each with the notifier `runs` it created; `[]` if none, `404` for an unknown run
 - `POST /api/runs/:id/cancel` — cancels `pending`/`retrying`/`waiting` runs; `409` if already running/completed/failed
 - `POST /api/runs/bulk-cancel` / `bulk-retry` — `{ filter: { status?, functionName? } }`; bulk-cancel accepts `pending`/`retrying`/`waiting`
-- `GET /api/events` — list events newest first (`name`, `limit`, `offset`), each with `runCount`
+- `GET /api/events` — list events newest first (`name`, `limit`, `offset`; `internal=false` leaves out `stepwise/*`, `invoke/*` and `cron/*`), each with `runCount`
 - `GET /api/events/:id` — event detail with its runs
 - `POST /api/events/:id/replay` — re-dispatch the event's name + data under a new id; returns `{ id, replayOf, runs }`
 - `GET /api/integrations` — lists registered functions (`event` or `cron`, the other is null)
@@ -126,7 +127,7 @@ All `/api/*` routes require `Authorization: Bearer <token>` when `STEPPER_DASHBO
 
 ### packages/client
 
-`createClient<const Fns>(functions, { serverUrl })` — typed factory; infers valid event names and `data` shapes from the functions array at compile time via `InferEventMap<Fns>`. Zero runtime deps — types only depend on `@integration-stepper/core` as a devDependency. `client.getRun(id)` fetches `GET /api/runs/:id`; `client.waitForRun(id, { timeoutMs, pollIntervalMs, signal })` listens on `GET /api/stream` (fetch-based SSE reader in `sse.ts`, so it works in Node and sends the bearer token) for `run.updated` with that id (or `null`, bulk), re-fetches the run, and resolves `{ status, output, error }` once it is completed/failed/cancelled; polls as a fallback; rejects with `WaitForRunTimeoutError` / `RunNotFoundError`. Tests: `pnpm --filter @integration-stepper/client test`.
+`createClient<const Fns>(functions, { serverUrl })` — typed factory; infers valid event names and `data` shapes from the functions array at compile time via `InferEventMap<Fns>`. Zero runtime deps — types only depend on `@integration-stepper/core` as a devDependency. `client.getRun(id)` fetches `GET /api/runs/:id`; `client.waitForRun(id, { timeoutMs, pollIntervalMs, signal })` listens on `GET /api/stream` (fetch-based SSE reader in `sse.ts`, so it works in Node and sends the bearer token) for `run.updated` with that id (or `null`, bulk), re-fetches the run, and resolves `{ status, output, error }` once it is completed/failed/cancelled; polls as a fallback; rejects with `WaitForRunTimeoutError` / `RunNotFoundError`. `client.sendAndWait(name, data, sameOpts)` sends an event and resolves `Record<functionName, RunResult>` for all its runs (`{}` if none), over one stream and one poll timer (`waitForRuns`, shared with `waitForRun`); rejects with `SendAndWaitTimeoutError` (`eventId`, `pending`, finished `results`). `client.subscribe(onMessage, { onOpen, onClose })` exposes the stream and returns an unsubscribe function; it does not reconnect. Tests: `pnpm --filter @integration-stepper/client test`.
 
 ### packages/dashboard
 
@@ -135,8 +136,8 @@ Next.js 15 App Router, all pages are React Server Components (fetch from server 
 Routes:
 - `/` — overview: status counts + recent runs + integrations list
 - `/runs` — filterable run list (status filter via query params)
-- `/runs/[id]` — run detail with step timeline, duration, output/error per step, and what a waiting run is waiting for
-- `/events`, `/events/[id]` — events browser; event detail with its runs and a "Replay event" action
+- `/runs/[id]` — run detail with step timeline, duration, output/error per step, what a waiting run is waiting for, and its lifecycle events with the notifier runs they created
+- `/events`, `/events/[id]` — events browser (`?internal=hide` hides runtime-emitted events); event detail with its runs and a "Replay event" action (not for `invoke/*` and `cron/*`)
 - `/api/stream` (route handler) — same-origin proxy for the server SSE stream that adds the bearer token; `LiveRefresh` uses it to `router.refresh()` the runs, run detail and events pages
 - `/integrations` — list of registered integrations
 

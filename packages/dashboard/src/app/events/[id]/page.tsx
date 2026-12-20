@@ -14,6 +14,8 @@ export default async function EventDetailPage({ params }: { params: Promise<{ id
   const { id } = await params
   const event = await getEvent(decodeURIComponent(id)).catch(() => null)
   if (!event) notFound()
+  // The server refuses to replay step.invoke and cron events; lifecycle (stepwise/*) ones are fine
+  const canReplay = !/^(invoke|cron)\//.test(event.name)
 
   return (
     <div className="max-w-3xl space-y-8">
@@ -31,15 +33,17 @@ export default async function EventDetailPage({ params }: { params: Promise<{ id
               <LiveRefresh />
             </div>
           </div>
-          <form action={replay.bind(null, event.id)}>
-            <button
-              type="submit"
-              title="Send this event's name and data again under a new id"
-              className="flex-shrink-0 text-xs px-3 py-1.5 rounded-md border border-zinc-700 text-zinc-400 hover:border-indigo-700 hover:text-indigo-300 hover:bg-indigo-950/30 transition-colors"
-            >
-              Replay event
-            </button>
-          </form>
+          {canReplay && (
+            <form action={replay.bind(null, event.id)}>
+              <button
+                type="submit"
+                title="Send this event's name and data again under a new id"
+                className="flex-shrink-0 text-xs px-3 py-1.5 rounded-md border border-zinc-700 text-zinc-400 hover:border-indigo-700 hover:text-indigo-300 hover:bg-indigo-950/30 transition-colors"
+              >
+                Replay event
+              </button>
+            </form>
+          )}
         </div>
       </div>
 
